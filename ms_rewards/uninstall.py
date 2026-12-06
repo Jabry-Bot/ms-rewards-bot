@@ -36,7 +36,19 @@ log = logging.getLogger("uninstall")
 def _remove_task() -> None:
     """Quita la Scheduled Task (winutil, Python puro)."""
     print("[*] Quitando tarea programada...")
-    if winutil.uninstall_task():
+    try:
+        removed = winutil.uninstall_task()
+    except Exception as exc:
+        if not winutil.is_access_denied(exc):
+            raise
+        # La registró el instalador como administrador: hace falta su permiso.
+        print("  Windows pide permiso de administrador para quitarla: acepta el aviso.")
+        code = winutil.run_elevated(["task-uninstall", "--user", winutil.current_user()])
+        print("  OK, tarea eliminada." if code == 0 else
+              f"  AVISO: no se pudo quitar (código {code}). Bórrala a mano en el "
+              "Programador de tareas («MsRewardsBot»).")
+        return
+    if removed:
         print("  OK, tarea eliminada.")
     else:
         print("  No estaba registrada. Nada que hacer.")

@@ -337,6 +337,34 @@ async def _start_app_task(context, log) -> asyncio.Task | None:
         return None
 
 
+def app_pending_today(last_run: dict, today: str | None = None) -> bool:
+    """¿Falta hoy la app de Bing? (según su resumen en last_run.json)."""
+    app = last_run.get("app") or {}
+    if app.get("date") != (today or datetime.now().date().isoformat()):
+        return True
+    if app.get("linked") is False:
+        return False            # sin vincular: no hay nada que hacer
+    return not (app.get("checkin") in ("ok", "done")
+                and app.get("read_status") in ("ok", "done", "unavailable"))
+
+
+def _app_without_session(log) -> None:
+    """
+    Sin sesión en el navegador, la app de Bing se hace igual: va con su propio
+    permiso, no con las cookies del navegador (antes se perdía también su +30).
+    Una vez al día aunque la tarea reintente; el estado sigue «sin sesión».
+    """
+    if not config.APP_ACTIVITIES or not app_pending_today(runstate.read()):
+        return
+    try:
+        import app_rewards  # noqa: PLC0415
+        result = asyncio.run(app_rewards.run_app_activities(context=None, done_today=False))
+    except Exception as exc:
+        log.exception("actividades de la app de Bing fallaron: %s", exc)
+        return
+    runstate.write(app=app_rewards.summarize(result))
+
+
 async def _post_run_heal() -> list[str]:
     """
     Si hay selectores rotos y estamos en modo maintainer, dispara healer.heal
@@ -385,6 +413,8 @@ def _setup_mode() -> None:
     log.info(
         "Chrome lanzado en :%d con perfil %s.\n"
         "→ Inicia sesión en https://rewards.bing.com\n"
+        "→ Si Microsoft pregunta «¿Mantener la sesión iniciada?», pulsa «Sí»: si no,\n"
+        "  la sesión se pierde al cerrar el navegador y el bot no puede entrar\n"
         "→ Cuando termines, cierra esta consola (Chrome puede seguir abierto)\n",
         config.CDP_PORT,
         config.USER_DATA_DIR,
@@ -630,6 +660,7 @@ def _main_locked(args, log) -> int:
 
     # Sin sesión: mark_needs_relogin ya dejó el estado; no pisarlo con "empty".
     if info.get("session_failed"):
+        _app_without_session(log)
         return 0
 
     # 4) Estado final (incluye nivel y puntos para visibilidad del usuario)

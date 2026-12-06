@@ -87,6 +87,157 @@ LOGON_RETRY_FOR = "PT12H"
 DAILY_RETRY_FOR = "PT10H"
 
 
+# --- Permisos de la tarea ----------------------------------------------------
+# El instalador corre como administrador (--uac-admin) y registra la tarea desde
+# ahí: Windows la deja entonces a nombre de «Administradores» y el usuario solo
+# puede LEERLA, así que «Registrar tarea»/«Quitar tarea» del panel (que no es
+# administrador) fallaban con E_ACCESSDENIED. Ahora el registro elevado le da
+# al usuario control total, y para las tareas ya creadas así se pide permiso
+# (aviso de Windows) solo cuando de verdad hay que cambiarlas.
+E_ACCESSDENIED = -2147024891   # 0x80070005
+ERROR_CANCELLED = 1223         # el usuario dijo «No» en el aviso de Windows
+
+
+def is_access_denied(exc: BaseException) -> bool:
+    """¿Windows negó el acceso? com_error trae E_ACCESSDENIED en el hresult o,
+    desde RegisterTaskDefinition, dentro de excepinfo (último campo)."""
+    if isinstance(exc, PermissionError):
+        return True
+    args = getattr(exc, "args", None) or ()
+    codes = [args[0]] if args else []
+    if len(args) > 2 and isinstance(args[2], tuple) and len(args[2]) > 5:
+        codes.append(args[2][5])
+    return E_ACCESSDENIED in codes
+
+
+def task_sddl(user_sid: str) -> str:
+    """Permisos con los que se registra la tarea desde un proceso elevado:
+    Administradores y SYSTEM como siempre, y el usuario con control total."""
+    return f"D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;FA;;;{user_sid})"
+
+
+def _is_elevated() -> bool:
+    try:
+        from win32com.shell import shell  # type: ignore
+        return bool(shell.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _user_sid(user: str) -> str | None:
+    try:
+        import win32security  # type: ignore
+        sid = win32security.LookupAccountName(None, user)[0]
+        return win32security.ConvertSidToStringSid(sid)
+    except Exception as exc:
+        log.warning("no se pudo resolver el SID de %s: %s", user, exc)
+        return None
+
+
+def _same_user(a: str, b: str) -> bool:
+    """'EQUIPO\\ana' == 'ana' (el Task Scheduler no siempre guarda el dominio)."""
+    return a.rsplit("\\", 1)[-1].strip().lower() == b.rsplit("\\", 1)[-1].strip().lower()
+
+
+def task_matches(desc: str, principal: str, action_path: str, action_args: str, *,
+                 user: str, exes: tuple[str, ...], run_py: str) -> bool:
+    """¿La tarea registrada ya es la que registraría install_task()? (versión
+    de la definición, usuario y comando del bot de ESTA instalación)."""
+    norm = os.path.normcase
+    return (f"[{TASK_SCHEMA}]" in (desc or "")
+            and _same_user(principal or "", user)
+            and norm(action_path or "") in {norm(e) for e in exes}
+            and norm(run_py) in norm(action_args or ""))
+
+
+def task_is_current(task_name: str = TASK_NAME, user: str | None = None) -> bool:
+    """True si la tarea existe y no hace falta volver a registrarla."""
+    try:
+        td = _scheduler().GetFolder("\\").GetTask(task_name).Definition
+        action = td.Actions.Item(1)
+        return task_matches(td.RegistrationInfo.Description, td.Principal.UserId,
+                            action.Path, action.Arguments, user=user or current_user(),
+                            exes=(str(_VENV_PYW), str(_VENV_PY)), run_py=str(_RUN_PY))
+    except Exception:
+        return False
+
+
+def run_elevated(cmd_args: list[str], timeout_s: float = 300) -> int:
+    """
+    Repite este comando de winutil como administrador (aviso de Windows) y
+    devuelve su código de salida; ERROR_CANCELLED si el usuario no acepta.
+    Lo que registra el proceso elevado se vuelca en este log al terminar.
+    """
+    import tempfile
+    import subprocess
+    import win32con  # type: ignore
+    import win32event  # type: ignore
+    import win32process  # type: ignore
+    import pywintypes  # type: ignore
+    from win32com.shell import shell, shellcon  # type: ignore
+
+    fd, log_file = tempfile.mkstemp(prefix="jab-rewards-", suffix=".log")
+    os.close(fd)
+    exe = str(_VENV_PYW if _VENV_PYW.exists() else sys.executable)
+    params = subprocess.list2cmdline(
+        [str(Path(__file__).resolve()), *cmd_args, "--elevated", "--log", log_file])
+    try:
+        try:
+            info = shell.ShellExecuteEx(
+                fMask=shellcon.SEE_MASK_NOCLOSEPROCESS, lpVerb="runas",
+                lpFile=exe, lpParameters=params, nShow=win32con.SW_HIDE)
+        except pywintypes.error as exc:
+            if exc.winerror == ERROR_CANCELLED:
+                log.error("no se aceptó el aviso de Windows: no se cambió nada")
+                return ERROR_CANCELLED
+            raise
+        proc = info["hProcess"]
+        if win32event.WaitForSingleObject(proc, int(timeout_s * 1000)) != win32event.WAIT_OBJECT_0:
+            log.error("el proceso como administrador no terminó a tiempo")
+            return 1
+        code = int(win32process.GetExitCodeProcess(proc))
+        try:
+            for line in Path(log_file).read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    log.info("[admin] %s", line)
+        except OSError:
+            pass
+        return code
+    finally:
+        try:
+            os.unlink(log_file)
+        except OSError:
+            pass
+
+
+def run_task_cmd(cmd: str, user: str | None = None, *, task_name: str = TASK_NAME,
+                 elevated_child: bool = False) -> int:
+    """
+    task-install / task-uninstall con la vuelta para tareas que creó el
+    instalador como administrador. 0 si la tarea queda como se pidió.
+    """
+    user = user or current_user()
+    try:
+        if cmd == "task-install":
+            install_task(task_name, user=user)
+        else:
+            uninstall_task(task_name)
+        return 0
+    except Exception as exc:
+        if elevated_child or not is_access_denied(exc):
+            raise
+    if cmd == "task-install" and task_is_current(task_name, user=user):
+        log.info("la tarea ya estaba registrada y al día (la creó el instalador "
+                 "como administrador): no hace falta cambiarla")
+        return 0
+    log.warning("la tarea la creó el instalador como administrador y Windows pide "
+                "permiso para cambiarla: acepta el aviso de Windows")
+    code = run_elevated([cmd, "--user", user, "--name", task_name])
+    if code == 0:
+        log.info("hecho con permiso de administrador")
+    return code
+
+
 def _set_repetition(trigger, duration: str) -> None:
     rep = trigger.Repetition
     rep.Interval = RETRY_INTERVAL
@@ -95,7 +246,7 @@ def _set_repetition(trigger, duration: str) -> None:
 
 
 def install_task(task_name: str = TASK_NAME, *, daily_time: str | None = None,
-                 logon_delay: str | None = None) -> None:
+                 logon_delay: str | None = None, user: str | None = None) -> None:
     """
     Registra la Scheduled Task del bot: arranca al iniciar sesión (con un
     retardo aleatorio) y a diario a una hora aleatoria entre las 10:00 y 14:00,
@@ -104,6 +255,7 @@ def install_task(task_name: str = TASK_NAME, *, daily_time: str | None = None,
 
     daily_time ("HH:MM") y logon_delay ("PT5M") permiten conservar los valores
     de una tarea ya registrada al migrarla; si faltan se eligen al azar.
+    `user` lo pasa el proceso elevado (puede ser otra cuenta de administrador).
     """
     svc = _scheduler()
     root = svc.GetFolder("\\")
@@ -111,7 +263,7 @@ def install_task(task_name: str = TASK_NAME, *, daily_time: str | None = None,
 
     td.RegistrationInfo.Description = _TASK_DESC
 
-    user = current_user()
+    user = user or current_user()
     exe = str(_VENV_PYW if _VENV_PYW.exists() else _VENV_PY)
 
     # --- Triggers ---
@@ -155,8 +307,14 @@ def install_task(task_name: str = TASK_NAME, *, daily_time: str | None = None,
     p.LogonType = 3   # TASK_LOGON_INTERACTIVE_TOKEN
     p.RunLevel = 0    # TASK_RUNLEVEL_LUA (limited)
 
-    # CREATE_OR_UPDATE=6, logonType interactive token=3
-    root.RegisterTaskDefinition(task_name, td, 6, user, None, 3)
+    # CREATE_OR_UPDATE=6, logonType interactive token=3. Desde un proceso
+    # elevado (el instalador) se dan permisos al usuario: si no, la tarea queda
+    # a nombre de «Administradores» y el panel no puede cambiarla ni quitarla.
+    sid = _user_sid(user) if _is_elevated() else None
+    if sid:
+        root.RegisterTaskDefinition(task_name, td, 6, user, None, 3, task_sddl(sid))
+    else:
+        root.RegisterTaskDefinition(task_name, td, 6, user, None, 3)
     log.info("Scheduled Task '%s' registrada (logon + diaria %02d:%02d, "
              "reintentos cada %s)", task_name, hh, mm, RETRY_INTERVAL)
 
@@ -200,7 +358,9 @@ def uninstall_task(task_name: str = TASK_NAME) -> bool:
         root.DeleteTask(task_name, 0)
         log.info("Scheduled Task '%s' eliminada", task_name)
         return True
-    except Exception:
+    except Exception as exc:
+        if is_access_denied(exc):   # existe, pero la creó el instalador elevado
+            raise
         log.info("Scheduled Task '%s' no existía", task_name)
         return False
 
@@ -377,6 +537,21 @@ def kill_browser_processes(proc_name: str, cmdline_substr: str) -> int:
 
 
 # --- CLI -----------------------------------------------------------------
+def _opt(args: list[str], name: str) -> str | None:
+    """Valor de una opción «--nombre valor» (None si no está)."""
+    if name in args:
+        i = args.index(name)
+        if i + 1 < len(args):
+            return args[i + 1]
+    return None
+
+
+def _file_handler(path: str) -> logging.Handler:
+    h = logging.FileHandler(path, encoding="utf-8")
+    h.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    return h
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -394,13 +569,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     cmd = args[0]
+    log_file = _opt(args, "--log")
+    if log_file:   # proceso elevado: sin consola, el log va a un fichero
+        logging.getLogger().addHandler(_file_handler(log_file))
     try:
-        if cmd == "task-install":
-            install_task()
-            return 0
-        if cmd == "task-uninstall":
-            uninstall_task()
-            return 0
+        if cmd in ("task-install", "task-uninstall"):
+            return run_task_cmd(cmd, _opt(args, "--user"),
+                                task_name=_opt(args, "--name") or TASK_NAME,
+                                elevated_child="--elevated" in args)
         if cmd == "task-status":
             print(json.dumps(task_status(), ensure_ascii=False))
             return 0

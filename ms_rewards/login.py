@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from urllib.parse import urlsplit
 
 from patchright.async_api import BrowserContext, Page
 
@@ -31,11 +32,30 @@ REWARDS_HOME = "https://rewards.bing.com/"
 LOGIN_URL = "https://login.live.com/"
 
 
+# Páginas de inicio de sesión de Microsoft. La web nueva de Rewards, sin sesión,
+# redirige sola a login.live.com/oauth20_authorize… y ahí no hay botón
+# «Iniciar sesión» de Rewards: antes eso se tomaba por sesión activa y el bot
+# hacía toda la corrida sin cuenta (búsquedas y diario sin puntos).
+_LOGIN_HOSTS = ("login.live.com", "login.microsoftonline.com", "login.microsoft.com",
+                "account.live.com")
+
+
+def on_login_page(url: str) -> bool:
+    """True si la URL es de la página de inicio de sesión de Microsoft."""
+    try:
+        host = (urlsplit(url or "").hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _LOGIN_HOSTS
+
+
 async def _is_signed_in(page: Page) -> bool:
     """
     True si la página actual indica que el usuario está logueado.
     Heurística doble: ausencia del botón de login + presencia de UI de cuenta.
     """
+    if on_login_page(page.url):
+        return False
     try:
         sign_in = await page.query_selector(selectors.get("rewards.signin_button"))
         if sign_in:
@@ -205,14 +225,24 @@ async def _api_signed_in(context: BrowserContext) -> bool:
     sin tocar la pestaña en la que el usuario está escribiendo."""
     try:
         r = await context.request.get(REWARDS_API, timeout=15_000)
-        if not r.ok:
-            return False
-        data = await r.json()
+        data = await r.json() if r.ok else None
+        dash = data.get("dashboard") if isinstance(data, dict) else None
+        status = dash.get("userStatus") if isinstance(dash, dict) else None
+        if isinstance(status, dict) and isinstance(status.get("availablePoints"), int):
+            return True
     except Exception:
-        return False
-    dash = data.get("dashboard") if isinstance(data, dict) else None
-    status = dash.get("userStatus") if isinstance(dash, dict) else None
-    return isinstance(status, dict) and isinstance(status.get("availablePoints"), int)
+        pass
+    # Cuentas en las que la API ya no responde: /earn trae el saldo si hay
+    # sesión (sin ella redirige al inicio de sesión de Microsoft).
+    try:
+        import dashboard_api  # noqa: PLC0415
+        r = await context.request.get(dashboard_api.EARN_URL, timeout=20_000)
+        if r.ok and not on_login_page(r.url):
+            dash = dashboard_api.dashboard_from_rsc(await r.text())
+            return dashboard_api.parse_points(dash) is not None
+    except Exception:
+        pass
+    return False
 
 
 async def browser_login(context: BrowserContext, *, timeout_s: float = 900,

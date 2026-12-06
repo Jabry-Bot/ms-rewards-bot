@@ -46,7 +46,9 @@ broken_selectors: list[dict] = []
 
 def _record_broken(key: str, page_url: str, html: str) -> None:
     broken_selectors.append({"key": key, "url": page_url, "html": html})
-    log.warning("fallo detectado: %s en %s", key, page_url)
+    # Sin la query: en la página de inicio de sesión ocupa medio log (state,
+    # code_challenge…) y no aporta nada al leerlo.
+    log.warning("fallo detectado: %s en %s", key, (page_url or "").split("?", 1)[0])
 
 
 async def _click_claim_buttons(page: Page) -> int:
